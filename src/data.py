@@ -2,8 +2,10 @@
 src/data.py
 Task 2.1 — fetch and cache raw price data for the 6 series.
 Task 2.2 — merge into one aligned, cleaned price panel.
+Task 2.3 — compute daily returns (log returns, except ^TNX = level change).
 """
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from pathlib import Path
@@ -49,8 +51,7 @@ def build_price_panel(tickers: list, calendar_ticker: str = "^GSPC") -> pd.DataF
     """
     Merge Close prices for all tickers onto calendar_ticker's trading days.
     Forward-fills gaps of up to 3 days, then drops any row where a series
-    is still missing after that (this naturally truncates the start of the
-    sample to when the latest-starting series, e.g. GC=F, has data).
+    is still missing after that.
     """
     calendar = load_close(calendar_ticker).index
     data = {t: load_close(t) for t in tickers}
@@ -58,6 +59,33 @@ def build_price_panel(tickers: list, calendar_ticker: str = "^GSPC") -> pd.DataF
     panel = panel.ffill(limit=3)
     panel = panel.dropna()
     return panel
+
+
+def compute_returns(panel: pd.DataFrame, level_change_cols: list = None) -> pd.DataFrame:
+    """
+    Daily log returns for every column, except columns in level_change_cols
+    which get a plain difference instead (used for ^TNX, a yield not a
+    price). Reports any date where a price was non-positive (log undefined)
+    before dropping it, instead of dropping it silently.
+    """
+    if level_change_cols is None:
+        level_change_cols = []
+    returns = pd.DataFrame(index=panel.index)
+    for col in panel.columns:
+        if col in level_change_cols:
+            returns[col] = panel[col].diff()
+        else:
+            returns[col] = np.log(panel[col] / panel[col].shift(1))
+
+    bad_mask = ~np.isfinite(returns).all(axis=1)
+    bad_dates = [d for d in returns.index[bad_mask] if d != panel.index[0]]
+    if bad_dates:
+        print(f"  Non-finite return(s) on {len(bad_dates)} date(s) beyond the expected leading NaN:")
+        for d in bad_dates:
+            print(f"    {d.date()}: prices that day = {panel.loc[d].to_dict()}")
+
+    returns = returns.dropna()
+    return returns
 
 
 def save_processed(df: pd.DataFrame, name: str) -> Path:
@@ -69,7 +97,7 @@ def save_processed(df: pd.DataFrame, name: str) -> Path:
 
 
 if __name__ == "__main__":
-    # Task 2.1 — fetch and cache raw series (safe to re-run; overwrites)
+    # Task 2.1 — fetch and cache raw series
     for ticker in TICKERS:
         print(f"Fetching {ticker} ...")
         try:
@@ -79,21 +107,20 @@ if __name__ == "__main__":
             continue
         path = save_raw(df, ticker)
         print(f"  saved {len(df)} rows -> {path}")
-        print(f"  date range: {df.index.min().date()} to {df.index.max().date()}")
 
     # Task 2.2 — merge into one aligned, cleaned panel
     print("\nBuilding merged price panel ...")
     panel = build_price_panel(TICKERS)
     print(f"  panel shape: {panel.shape}")
-    print(f"  panel date range: {panel.index.min().date()} to {panel.index.max().date()}")
-    print(f"  remaining NaNs: {panel.isna().sum().sum()}")
+    save_processed(panel, "prices")
 
-    path = save_processed(panel, "prices")
+    # Task 2.3 — daily returns
+    print("\nComputing daily returns ...")
+    returns = compute_returns(panel, level_change_cols=["^TNX"])
+    print(f"  returns shape: {returns.shape}")
+    print(f"  first date: {returns.index.min().date()}")
+    print(f"  last date: {returns.index.max().date()}")
+    path = save_processed(returns, "returns")
     print(f"  saved -> {path}")
-
-    print("\nCrisis-date spot check (1-day % change, all 6 series):")
-    returns_check = panel.pct_change()
-    for date in ["2008-09-15", "2020-03-16", "2022-06-13"]:
-        row = returns_check.asof(date)
-        print(f"\n  {date}:")
-        print((row * 100).round(2).to_string())
+    print("\n  returns summary:")
+    print(returns.describe().to_string())
