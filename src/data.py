@@ -3,15 +3,20 @@ src/data.py
 Task 2.1 — fetch and cache raw price data for the 6 series.
 Task 2.2 — merge into one aligned, cleaned price panel.
 Task 2.3 — compute daily returns (log returns, except ^TNX = level change).
+Task 2.4 — SPX realized volatility target (RV, log-RV).
 """
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 from pathlib import Path
 
 RAW_DIR = Path("data/raw")
 PROCESSED_DIR = Path("data/processed")
+FIGURES_DIR = Path("reports/figures")
 
 TICKERS = ["^GSPC", "GC=F", "CL=F", "DX-Y.NYB", "^TNX", "^VIX"]
 START = "2000-01-01"
@@ -88,6 +93,31 @@ def compute_returns(panel: pd.DataFrame, level_change_cols: list = None) -> pd.D
     return returns
 
 
+def compute_rv_target(returns: pd.DataFrame, price_col: str = "^GSPC", epsilon: float = 1e-8) -> pd.DataFrame:
+    """
+    SPX realized volatility target: RV_t = r_t^2 (squared daily log return).
+    log_RV = log(RV_t + epsilon) — epsilon floors RV before the log so a
+    near-zero return day doesn't produce log(0) = -inf.
+    """
+    rv = returns[price_col] ** 2
+    log_rv = np.log(rv + epsilon)
+    out = pd.DataFrame({"RV": rv, "log_RV": log_rv})
+    return out
+
+
+def plot_log_rv(rv_df: pd.DataFrame, path: Path):
+    """Quick time-series plot of log-RV, saved to file (no popup window)."""
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(rv_df.index, rv_df["log_RV"], linewidth=0.5)
+    ax.set_title("S&P 500 log-RV (squared daily log return), 2000-2026")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("log(RV + epsilon)")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def save_processed(df: pd.DataFrame, name: str) -> Path:
     """Save a processed DataFrame to data/processed/{name}.parquet."""
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
@@ -118,9 +148,17 @@ if __name__ == "__main__":
     print("\nComputing daily returns ...")
     returns = compute_returns(panel, level_change_cols=["^TNX"])
     print(f"  returns shape: {returns.shape}")
-    print(f"  first date: {returns.index.min().date()}")
-    print(f"  last date: {returns.index.max().date()}")
-    path = save_processed(returns, "returns")
-    print(f"  saved -> {path}")
-    print("\n  returns summary:")
-    print(returns.describe().to_string())
+    save_processed(returns, "returns")
+
+    # Task 2.4 — SPX RV target
+    print("\nComputing SPX RV target ...")
+    rv_target = compute_rv_target(returns, price_col="^GSPC", epsilon=1e-8)
+    print(f"  rv_target shape: {rv_target.shape}")
+    print(f"  mean daily RV: {rv_target['RV'].mean():.8f}")
+    print(f"  mean daily log-RV: {rv_target['log_RV'].mean():.4f}")
+    print(f"  implied annualized vol: {np.sqrt(rv_target['RV'].mean() * 252) * 100:.2f}%")
+    save_processed(rv_target, "rv_target")
+
+    fig_path = FIGURES_DIR / "rv_target_check.png"
+    plot_log_rv(rv_target, fig_path)
+    print(f"  plot saved -> {fig_path}")
