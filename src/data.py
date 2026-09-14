@@ -5,6 +5,7 @@ Task 2.2 — merge into one aligned, cleaned price panel.
 Task 2.3 — compute daily returns (log returns, except ^TNX = level change).
 Task 2.4 — SPX realized volatility target (RV, log-RV).
 Task 2.5 — HAR-X feature matrix (18 columns: daily/weekly/monthly RV lags x 6 assets).
+Task 2.6 — sanity checks before modelling starts.
 """
 
 import numpy as np
@@ -131,8 +132,7 @@ def build_har_features(asset_rv: pd.DataFrame) -> pd.DataFrame:
       {asset}_w : weekly  = mean of RV over the last 5 trading days (incl. t)
       {asset}_m : monthly = mean of RV over the last 22 trading days (incl. t)
     6 assets x 3 lags = 18 columns. Drops the leading rows that don't yet
-    have a full 22-day window (no look-ahead — this is just "not enough
-    history yet", not using any future information).
+    have a full 22-day window.
     """
     features = {}
     for col in asset_rv.columns:
@@ -150,6 +150,73 @@ def save_processed(df: pd.DataFrame, name: str) -> Path:
     path = PROCESSED_DIR / f"{name}.parquet"
     df.to_parquet(path)
     return path
+
+
+def plot_rv_with_crises(rv_df: pd.DataFrame, path: Path):
+    """Log-RV time series with the 2008 / 2020 / 2022 crisis periods shaded."""
+    crisis_periods = [
+        ("2008-01-01", "2009-06-30", "GFC"),
+        ("2020-02-01", "2020-06-30", "COVID"),
+        ("2022-01-01", "2022-12-31", "2022 inflation shock"),
+    ]
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(rv_df.index, rv_df["log_RV"], linewidth=0.5, color="steelblue")
+    for start, end, label in crisis_periods:
+        ax.axvspan(pd.Timestamp(start), pd.Timestamp(end), color="red", alpha=0.15)
+    ax.set_title("S&P 500 log-RV with crisis periods shaded")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("log(RV + epsilon)")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_rv_correlation(asset_rv: pd.DataFrame, path: Path) -> pd.DataFrame:
+    """Correlation heatmap of the 6 assets' own RV series. Returns the matrix."""
+    corr = asset_rv.corr()
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(corr.values, vmin=-1, vmax=1, cmap="coolwarm")
+    ax.set_xticks(range(len(corr.columns)))
+    ax.set_yticks(range(len(corr.columns)))
+    ax.set_xticklabels(corr.columns, rotation=45, ha="right")
+    ax.set_yticklabels(corr.columns)
+    for i in range(len(corr.columns)):
+        for j in range(len(corr.columns)):
+            ax.text(j, i, f"{corr.values[i, j]:.2f}", ha="center", va="center", fontsize=8)
+    fig.colorbar(im, ax=ax, label="correlation")
+    ax.set_title("Correlation of daily RV across the 6 assets")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return corr
+
+
+def plot_rv_distribution(rv_df: pd.DataFrame, path: Path):
+    """Histogram of RV (level) — expected to be right-skewed."""
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.hist(rv_df["RV"], bins=100, color="steelblue")
+    ax.set_title("Distribution of RV (level) — expect right-skew")
+    ax.set_xlabel("RV")
+    ax.set_ylabel("count")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_log_rv_distribution(rv_df: pd.DataFrame, path: Path):
+    """Histogram of log-RV — expected to be more symmetric than RV."""
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.hist(rv_df["log_RV"], bins=100, color="steelblue")
+    ax.set_title("Distribution of log-RV — expect more symmetric")
+    ax.set_xlabel("log(RV + epsilon)")
+    ax.set_ylabel("count")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 
 if __name__ == "__main__":
@@ -188,5 +255,25 @@ if __name__ == "__main__":
     asset_rv = compute_asset_rv(returns)
     features = build_har_features(asset_rv)
     print(f"  feature matrix shape: {features.shape}")
-    print(f"  columns ({len(features.columns)}): {list(features.columns)}")
     save_processed(features, "features_har_x")
+
+    # Task 2.6 — sanity checks
+    print("\nRunning Task 2.6 sanity checks ...")
+    checks_dir = FIGURES_DIR / "data_checks"
+
+    plot_rv_with_crises(rv_target, checks_dir / "rv_time_series_crises.png")
+    print(f"  saved -> {checks_dir / 'rv_time_series_crises.png'}")
+
+    corr = plot_rv_correlation(asset_rv, checks_dir / "rv_correlation_matrix.png")
+    print(f"  saved -> {checks_dir / 'rv_correlation_matrix.png'}")
+    print("  correlation matrix (asset RV, pairwise):")
+    print(corr.round(2).to_string())
+
+    plot_rv_distribution(rv_target, checks_dir / "rv_distribution.png")
+    print(f"  saved -> {checks_dir / 'rv_distribution.png'}")
+
+    plot_log_rv_distribution(rv_target, checks_dir / "log_rv_distribution.png")
+    print(f"  saved -> {checks_dir / 'log_rv_distribution.png'}")
+
+    n_nan_features = features.isna().sum().sum()
+    print(f"  remaining NaNs in feature matrix: {n_nan_features}")
