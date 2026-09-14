@@ -4,6 +4,7 @@ Task 2.1 — fetch and cache raw price data for the 6 series.
 Task 2.2 — merge into one aligned, cleaned price panel.
 Task 2.3 — compute daily returns (log returns, except ^TNX = level change).
 Task 2.4 — SPX realized volatility target (RV, log-RV).
+Task 2.5 — HAR-X feature matrix (18 columns: daily/weekly/monthly RV lags x 6 assets).
 """
 
 import numpy as np
@@ -118,6 +119,31 @@ def plot_log_rv(rv_df: pd.DataFrame, path: Path):
     plt.close(fig)
 
 
+def compute_asset_rv(returns: pd.DataFrame) -> pd.DataFrame:
+    """Squared daily return for every asset — each asset's own 'RV'."""
+    return returns ** 2
+
+
+def build_har_features(asset_rv: pd.DataFrame) -> pd.DataFrame:
+    """
+    3 HAR lag features per asset:
+      {asset}_d : daily   = RV_t
+      {asset}_w : weekly  = mean of RV over the last 5 trading days (incl. t)
+      {asset}_m : monthly = mean of RV over the last 22 trading days (incl. t)
+    6 assets x 3 lags = 18 columns. Drops the leading rows that don't yet
+    have a full 22-day window (no look-ahead — this is just "not enough
+    history yet", not using any future information).
+    """
+    features = {}
+    for col in asset_rv.columns:
+        features[f"{col}_d"] = asset_rv[col]
+        features[f"{col}_w"] = asset_rv[col].rolling(5).mean()
+        features[f"{col}_m"] = asset_rv[col].rolling(22).mean()
+    feat_df = pd.DataFrame(features, index=asset_rv.index)
+    feat_df = feat_df.dropna()
+    return feat_df
+
+
 def save_processed(df: pd.DataFrame, name: str) -> Path:
     """Save a processed DataFrame to data/processed/{name}.parquet."""
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
@@ -154,11 +180,13 @@ if __name__ == "__main__":
     print("\nComputing SPX RV target ...")
     rv_target = compute_rv_target(returns, price_col="^GSPC", epsilon=1e-8)
     print(f"  rv_target shape: {rv_target.shape}")
-    print(f"  mean daily RV: {rv_target['RV'].mean():.8f}")
-    print(f"  mean daily log-RV: {rv_target['log_RV'].mean():.4f}")
-    print(f"  implied annualized vol: {np.sqrt(rv_target['RV'].mean() * 252) * 100:.2f}%")
     save_processed(rv_target, "rv_target")
+    plot_log_rv(rv_target, FIGURES_DIR / "rv_target_check.png")
 
-    fig_path = FIGURES_DIR / "rv_target_check.png"
-    plot_log_rv(rv_target, fig_path)
-    print(f"  plot saved -> {fig_path}")
+    # Task 2.5 — HAR-X feature matrix
+    print("\nBuilding HAR-X feature matrix ...")
+    asset_rv = compute_asset_rv(returns)
+    features = build_har_features(asset_rv)
+    print(f"  feature matrix shape: {features.shape}")
+    print(f"  columns ({len(features.columns)}): {list(features.columns)}")
+    save_processed(features, "features_har_x")
