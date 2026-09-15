@@ -4,6 +4,7 @@ Task 3.2 — HAR-RV baseline.
 Task 3.3 — HAR-X (adds 15 intermarket predictor columns).
 Task 3.4 — LASSO.
 Task 3.5 — results table (HAR-RV vs HAR-X vs LASSO).
+Task 3.6 — OOS R^2 sanity check against the HAR literature.
 """
 
 import numpy as np
@@ -45,17 +46,30 @@ def predict_har_rv(results, X_test):
 
 
 def run_walk_forward(X, y_log, y_level, splits, cols):
-    """Walk-forward loop for an OLS HAR-style model using `cols`."""
+    """
+    Walk-forward loop for an OLS HAR-style model using `cols`. Saves both
+    the QLIKE-corrected level forecast (rv_forecast) AND the raw,
+    uncorrected log-space prediction (log_rv_pred_raw) — the correction
+    shift is right for level-space QLIKE/MSE but would bias a log-space
+    R^2 check, since it deliberately moves the prediction away from what
+    the model's least-squares fit actually produced.
+    """
     all_preds = []
     last_results = None
     for train_idx, test_idx in splits:
         X_train, y_train = X.iloc[train_idx], y_log.iloc[train_idx]
         X_test = X.iloc[test_idx]
         last_results = fit_har_ols(y_train, X_train, cols)
-        rv_hat = predict_har_ols(last_results, X_test, cols)
+
+        X_test_const = sm.add_constant(X_test[cols], has_constant="add")
+        y_hat_log_raw = last_results.predict(X_test_const)
+        sigma2 = last_results.mse_resid
+        rv_hat = np.exp(y_hat_log_raw + sigma2 / 2)
+
         block = pd.DataFrame({
             "rv_actual": y_level.iloc[test_idx].values,
             "rv_forecast": rv_hat.values,
+            "log_rv_pred_raw": y_hat_log_raw.values,
         }, index=X.index[test_idx])
         all_preds.append(block)
 
@@ -66,13 +80,7 @@ def run_walk_forward(X, y_log, y_level, splits, cols):
 
 
 def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
-    """
-    Walk-forward LASSO: standardize features (fit on train only, applied to
-    test), fit LassoCV with TimeSeriesSplit for the internal alpha search
-    (NOT default KFold, which would shuffle across time), predict next-day
-    VARIANCE with the same lognormal correction as the OLS models. Tracks
-    which features get a non-zero coefficient in each split.
-    """
+    """Same as run_walk_forward but for LASSO, with standardized features."""
     all_preds = []
     selection_counts = Counter()
     last_alpha = None
@@ -103,6 +111,7 @@ def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
         block = pd.DataFrame({
             "rv_actual": y_level.iloc[test_idx].values,
             "rv_forecast": rv_forecast,
+            "log_rv_pred_raw": y_hat_test_log,
         }, index=X.index[test_idx])
         all_preds.append(block)
 
@@ -123,6 +132,12 @@ def report(name, oos):
     print(f"\n{name}:")
     print(f"  OOS QLIKE: mean={oos['qlike'].mean():.4f}  median={oos['qlike'].median():.4f}")
     print(f"  OOS MSE:   mean={oos['mse'].mean():.8f}  median={oos['mse'].median():.8f}")
+
+
+def r_squared(actual, predicted):
+    ss_res = np.sum((actual - predicted) ** 2)
+    ss_tot = np.sum((actual - np.mean(actual)) ** 2)
+    return 1 - ss_res / ss_tot
 
 
 def df_to_markdown_table(df):
@@ -184,3 +199,21 @@ if __name__ == "__main__":
         f.write(df_to_markdown_table(comparison))
         f.write("\n")
     print(f"\nSaved -> {TABLES_DIR / 'week3_results.csv'} and .md")
+
+    # Task 3.6 — OOS R^2 sanity check (using the model's OWN direct log-space fit)
+    print("\n=== Task 3.6: OOS R\u00b2 sanity check ===")
+    for name, oos in [("HAR-RV", oos_har_rv), ("HAR-X", oos_har_x), ("LASSO", oos_lasso)]:
+        actual_log = np.log(oos["rv_actual"].values + 1e-8)
+        r2_log_raw = r_squared(actual_log, oos["log_rv_pred_raw"].values)
+        r2_level = r_squared(oos["rv_actual"].values, oos["rv_forecast"].values)
+        print(f"  {name}: R\u00b2 (raw log-RV fit) = {r2_log_raw:.4f}   R\u00b2 (level RV, QLIKE-corrected) = {r2_level:.4f}")
+
+    # Noise ceiling: RV_t = sigma_t^2 * Z_t, Z_t ~ chi-sq(1) (Task 1.1's own
+    # noisy-proxy model). Var(log(chi-sq_1)) = pi^2/2 is irreducible noise
+    # that no model, however good, could ever explain away.
+    var_log_chisq1 = (np.pi ** 2) / 2
+    var_log_rv_actual = np.var(np.log(rv_target["RV"].values + 1e-8))
+    max_possible_r2 = 1 - var_log_chisq1 / var_log_rv_actual
+    print(f"\nNoise ceiling check: Var(log RV), full sample = {var_log_rv_actual:.4f}")
+    print(f"Theoretical max R\u00b2 given the squared-return proxy's own noise: {max_possible_r2:.4f}")
+    print("(Even a perfect volatility forecast could not exceed this, with this proxy.)")
