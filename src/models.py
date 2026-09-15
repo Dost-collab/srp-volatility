@@ -4,7 +4,8 @@ Task 3.2 — HAR-RV baseline.
 Task 3.3 — HAR-X (adds 15 intermarket predictor columns).
 Task 3.4 — LASSO.
 Task 3.5 — results table (HAR-RV vs HAR-X vs LASSO).
-Task 3.6 — OOS R^2 sanity check against the HAR literature.
+Task 3.6 — OOS R^2 sanity check against a derived noise ceiling.
+Task 4.1 — Random Forest.
 """
 
 import numpy as np
@@ -15,6 +16,7 @@ from collections import Counter
 from sklearn.linear_model import LassoCV
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit
+from sklearn.ensemble import RandomForestRegressor
 
 from evaluate import walk_forward_splits, build_modeling_dataset, qlike_loss, mse_loss
 
@@ -23,14 +25,12 @@ TABLES_DIR = Path("reports/tables")
 
 
 def fit_har_ols(y_train: pd.Series, X_train: pd.DataFrame, cols: list):
-    """Fit an OLS HAR-style model using the given predictor columns."""
     X = sm.add_constant(X_train[cols], has_constant="add")
     model = sm.OLS(y_train, X)
     return model.fit()
 
 
 def predict_har_ols(results, X_test: pd.DataFrame, cols: list) -> pd.Series:
-    """Predict next-day VARIANCE with the lognormal mean correction."""
     X = sm.add_constant(X_test[cols], has_constant="add")
     y_hat_log = results.predict(X)
     sigma2 = results.mse_resid
@@ -46,14 +46,6 @@ def predict_har_rv(results, X_test):
 
 
 def run_walk_forward(X, y_log, y_level, splits, cols):
-    """
-    Walk-forward loop for an OLS HAR-style model using `cols`. Saves both
-    the QLIKE-corrected level forecast (rv_forecast) AND the raw,
-    uncorrected log-space prediction (log_rv_pred_raw) — the correction
-    shift is right for level-space QLIKE/MSE but would bias a log-space
-    R^2 check, since it deliberately moves the prediction away from what
-    the model's least-squares fit actually produced.
-    """
     all_preds = []
     last_results = None
     for train_idx, test_idx in splits:
@@ -80,7 +72,6 @@ def run_walk_forward(X, y_log, y_level, splits, cols):
 
 
 def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
-    """Same as run_walk_forward but for LASSO, with standardized features."""
     all_preds = []
     selection_counts = Counter()
     last_alpha = None
@@ -126,6 +117,52 @@ def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
 
     selection_freq = pd.Series(selection_counts).reindex(cols, fill_value=0) / n_splits_done
     return oos, selection_freq, last_alpha
+
+
+def run_walk_forward_rf(X, y_log, y_level, splits, cols, n_estimators=500, min_samples_leaf=5, random_state=0):
+    """
+    Walk-forward Random Forest. No feature scaling needed. Same lognormal
+    mean correction as the other models, using RF's own in-sample residual
+    variance — a consistency choice for fair comparison across the ladder,
+    not a rigorous distributional assumption for trees (note this in Ch.3).
+    """
+    all_preds = []
+    last_importances = None
+
+    for train_idx, test_idx in splits:
+        X_train, y_train = X.iloc[train_idx][cols], y_log.iloc[train_idx]
+        X_test = X.iloc[test_idx][cols]
+
+        rf = RandomForestRegressor(
+            n_estimators=n_estimators,
+            max_depth=None,
+            min_samples_leaf=min_samples_leaf,
+            random_state=random_state,
+            n_jobs=-1,
+        )
+        rf.fit(X_train, y_train.values)
+
+        y_hat_train_log = rf.predict(X_train)
+        resid = y_train.values - y_hat_train_log
+        sigma2 = np.var(resid)
+
+        y_hat_test_log = rf.predict(X_test)
+        rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
+
+        block = pd.DataFrame({
+            "rv_actual": y_level.iloc[test_idx].values,
+            "rv_forecast": rv_forecast,
+            "log_rv_pred_raw": y_hat_test_log,
+        }, index=X.index[test_idx])
+        all_preds.append(block)
+        last_importances = rf.feature_importances_
+
+    oos = pd.concat(all_preds).sort_index()
+    oos["qlike"] = qlike_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
+    oos["mse"] = mse_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
+
+    importances = pd.Series(last_importances, index=cols).sort_values(ascending=False)
+    return oos, importances
 
 
 def report(name, oos):
@@ -200,7 +237,7 @@ if __name__ == "__main__":
         f.write("\n")
     print(f"\nSaved -> {TABLES_DIR / 'week3_results.csv'} and .md")
 
-    # Task 3.6 — OOS R^2 sanity check (using the model's OWN direct log-space fit)
+    # Task 3.6 — OOS R^2 sanity check
     print("\n=== Task 3.6: OOS R\u00b2 sanity check ===")
     for name, oos in [("HAR-RV", oos_har_rv), ("HAR-X", oos_har_x), ("LASSO", oos_lasso)]:
         actual_log = np.log(oos["rv_actual"].values + 1e-8)
@@ -208,12 +245,18 @@ if __name__ == "__main__":
         r2_level = r_squared(oos["rv_actual"].values, oos["rv_forecast"].values)
         print(f"  {name}: R\u00b2 (raw log-RV fit) = {r2_log_raw:.4f}   R\u00b2 (level RV, QLIKE-corrected) = {r2_level:.4f}")
 
-    # Noise ceiling: RV_t = sigma_t^2 * Z_t, Z_t ~ chi-sq(1) (Task 1.1's own
-    # noisy-proxy model). Var(log(chi-sq_1)) = pi^2/2 is irreducible noise
-    # that no model, however good, could ever explain away.
     var_log_chisq1 = (np.pi ** 2) / 2
     var_log_rv_actual = np.var(np.log(rv_target["RV"].values + 1e-8))
     max_possible_r2 = 1 - var_log_chisq1 / var_log_rv_actual
     print(f"\nNoise ceiling check: Var(log RV), full sample = {var_log_rv_actual:.4f}")
     print(f"Theoretical max R\u00b2 given the squared-return proxy's own noise: {max_possible_r2:.4f}")
-    print("(Even a perfect volatility forecast could not exceed this, with this proxy.)")
+
+    # Task 4.1 — Random Forest
+    print("\nRunning Random Forest (slower — 500 trees x 100 splits, expect a few minutes) ...")
+    oos_rf, importances = run_walk_forward_rf(X, y_log, y_level, splits, HAR_X_COLS)
+    report("Random Forest", oos_rf)
+    oos_rf.to_parquet(TABLES_DIR / "rf_predictions.parquet")
+    r2_rf = r_squared(np.log(oos_rf["rv_actual"].values + 1e-8), oos_rf["log_rv_pred_raw"].values)
+    print(f"  R\u00b2 (raw log-RV fit) = {r2_rf:.4f}  (ceiling: {max_possible_r2:.4f})")
+    print("\nRF feature importances (final split, top 10):")
+    print(importances.head(10).to_string())
