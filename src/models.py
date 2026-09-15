@@ -1,13 +1,9 @@
 """
 src/models.py
-Task 3.2 — HAR-RV baseline.
-Task 3.3 — HAR-X (adds 15 intermarket predictor columns).
-Task 3.4 — LASSO.
-Task 3.5 — results table (HAR-RV vs HAR-X vs LASSO).
-Task 3.6 — OOS R^2 sanity check against a derived noise ceiling.
-Task 4.1 — Random Forest.
+Task 3.2-3.6 — HAR-RV, HAR-X, LASSO walk-forward models + comparison table.
+Task 4.1 — Random Forest walk-forward.
+Task 4.2 — XGBoost walk-forward, small fixed hyperparameter grid (no Optuna).
 """
-
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -17,28 +13,39 @@ from sklearn.linear_model import LassoCV
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.ensemble import RandomForestRegressor
+from xgboost import XGBRegressor
 
 from evaluate import walk_forward_splits, build_modeling_dataset, qlike_loss, mse_loss
 
 HAR_RV_COLS = ["^GSPC_d", "^GSPC_w", "^GSPC_m"]
 TABLES_DIR = Path("reports/tables")
 
+XGB_GRID = [
+    {"max_depth": 3, "learning_rate": 0.05, "n_estimators": 300},
+    {"max_depth": 3, "learning_rate": 0.10, "n_estimators": 300},
+    {"max_depth": 4, "learning_rate": 0.05, "n_estimators": 300},
+    {"max_depth": 4, "learning_rate": 0.10, "n_estimators": 300},
+    {"max_depth": 5, "learning_rate": 0.05, "n_estimators": 300},
+    {"max_depth": 5, "learning_rate": 0.10, "n_estimators": 300},
+]
 
-def fit_har_ols(y_train: pd.Series, X_train: pd.DataFrame, cols: list):
-    X = sm.add_constant(X_train[cols], has_constant="add")
-    model = sm.OLS(y_train, X)
+
+def fit_har_ols(y_train, X_train, cols):
+    X_ = sm.add_constant(X_train[cols].values, has_constant="add")
+    model = sm.OLS(y_train.values, X_)
     return model.fit()
 
 
-def predict_har_ols(results, X_test: pd.DataFrame, cols: list) -> pd.Series:
-    X = sm.add_constant(X_test[cols], has_constant="add")
-    y_hat_log = results.predict(X)
+def predict_har_ols(results, X_test, cols):
+    X_ = sm.add_constant(X_test[cols].values, has_constant="add")
+    y_hat_log = results.predict(X_)
     sigma2 = results.mse_resid
-    return np.exp(y_hat_log + sigma2 / 2)
+    rv_forecast = np.exp(y_hat_log + sigma2 / 2)
+    return y_hat_log, rv_forecast
 
 
-def fit_har_rv(y_train, X_train_har):
-    return fit_har_ols(y_train, X_train_har, HAR_RV_COLS)
+def fit_har_rv(y_train, X_train):
+    return fit_har_ols(y_train, X_train, HAR_RV_COLS)
 
 
 def predict_har_rv(results, X_test):
@@ -46,123 +53,185 @@ def predict_har_rv(results, X_test):
 
 
 def run_walk_forward(X, y_log, y_level, splits, cols):
-    all_preds = []
-    last_results = None
+    rows = []
     for train_idx, test_idx in splits:
-        X_train, y_train = X.iloc[train_idx], y_log.iloc[train_idx]
+        X_train, y_train_log = X.iloc[train_idx], y_log.iloc[train_idx]
         X_test = X.iloc[test_idx]
-        last_results = fit_har_ols(y_train, X_train, cols)
+        y_test_level = y_level.iloc[test_idx].values
+        test_dates = X.iloc[test_idx].index
 
-        X_test_const = sm.add_constant(X_test[cols], has_constant="add")
-        y_hat_log_raw = last_results.predict(X_test_const)
-        sigma2 = last_results.mse_resid
-        rv_hat = np.exp(y_hat_log_raw + sigma2 / 2)
+        results = fit_har_ols(y_train_log, X_train, cols)
+        y_hat_test_log, rv_forecast = predict_har_ols(results, X_test, cols)
 
-        block = pd.DataFrame({
-            "rv_actual": y_level.iloc[test_idx].values,
-            "rv_forecast": rv_hat.values,
-            "log_rv_pred_raw": y_hat_log_raw.values,
-        }, index=X.index[test_idx])
-        all_preds.append(block)
+        rows.append(pd.DataFrame({
+            "date": test_dates,
+            "rv_actual": y_test_level,
+            "rv_forecast": rv_forecast,
+            "log_rv_pred_raw": y_hat_test_log,
+        }))
 
-    oos = pd.concat(all_preds).sort_index()
+    oos = pd.concat(rows, ignore_index=True)
     oos["qlike"] = qlike_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
     oos["mse"] = mse_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
-    return oos, last_results
+    return oos
 
 
 def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
-    all_preds = []
+    rows = []
     selection_counts = Counter()
-    last_alpha = None
-    n_splits_done = 0
-
     for train_idx, test_idx in splits:
-        X_train, y_train = X.iloc[train_idx][cols], y_log.iloc[train_idx]
-        X_test = X.iloc[test_idx][cols]
+        X_train_raw = X.iloc[train_idx][cols].values
+        y_train_log = y_log.iloc[train_idx].values
+        X_test_raw = X.iloc[test_idx][cols].values
+        y_test_level = y_level.iloc[test_idx].values
+        test_dates = X.iloc[test_idx].index
 
         scaler = StandardScaler()
-        X_train_scaled = scaler.fit_transform(X_train)
-        X_test_scaled = scaler.transform(X_test)
+        X_train = scaler.fit_transform(X_train_raw)
+        X_test = scaler.transform(X_test_raw)
 
-        tscv = TimeSeriesSplit(n_splits=5)
-        lasso = LassoCV(cv=tscv, max_iter=10000, random_state=0)
-        lasso.fit(X_train_scaled, y_train.values)
-        last_alpha = lasso.alpha_
+        lasso = LassoCV(cv=TimeSeriesSplit(5), max_iter=10000, random_state=0)
+        lasso.fit(X_train, y_train_log)
 
-        y_hat_train_log = lasso.predict(X_train_scaled)
-        resid = y_train.values - y_hat_train_log
-        k = int(np.sum(lasso.coef_ != 0)) + 1
-        dof = max(len(resid) - k, 1)
-        sigma2 = np.sum(resid ** 2) / dof
+        nonzero = np.where(lasso.coef_ != 0)[0]
+        for i in nonzero:
+            selection_counts[cols[i]] += 1
 
-        y_hat_test_log = lasso.predict(X_test_scaled)
+        y_hat_train_log = lasso.predict(X_train)
+        resid = y_train_log - y_hat_train_log
+        k = len(nonzero) + 1
+        n = len(y_train_log)
+        sigma2 = np.sum(resid ** 2) / max(n - k, 1)
+
+        y_hat_test_log = lasso.predict(X_test)
         rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
 
-        block = pd.DataFrame({
-            "rv_actual": y_level.iloc[test_idx].values,
+        rows.append(pd.DataFrame({
+            "date": test_dates,
+            "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
-        }, index=X.index[test_idx])
-        all_preds.append(block)
+        }))
 
-        for c, coef in zip(cols, lasso.coef_):
-            if coef != 0:
-                selection_counts[c] += 1
-        n_splits_done += 1
-
-    oos = pd.concat(all_preds).sort_index()
+    oos = pd.concat(rows, ignore_index=True)
     oos["qlike"] = qlike_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
     oos["mse"] = mse_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
-
-    selection_freq = pd.Series(selection_counts).reindex(cols, fill_value=0) / n_splits_done
-    return oos, selection_freq, last_alpha
+    return oos, selection_counts
 
 
-def run_walk_forward_rf(X, y_log, y_level, splits, cols, n_estimators=500, min_samples_leaf=5, random_state=0):
-    """
-    Walk-forward Random Forest. No feature scaling needed. Same lognormal
-    mean correction as the other models, using RF's own in-sample residual
-    variance — a consistency choice for fair comparison across the ladder,
-    not a rigorous distributional assumption for trees (note this in Ch.3).
-    """
-    all_preds = []
+def run_walk_forward_rf(X, y_log, y_level, splits, cols, n_estimators=500,
+                         min_samples_leaf=5, random_state=0):
+    rows = []
     last_importances = None
-
     for train_idx, test_idx in splits:
-        X_train, y_train = X.iloc[train_idx][cols], y_log.iloc[train_idx]
-        X_test = X.iloc[test_idx][cols]
+        X_train = X.iloc[train_idx][cols].values
+        y_train_log = y_log.iloc[train_idx].values
+        X_test = X.iloc[test_idx][cols].values
+        y_test_level = y_level.iloc[test_idx].values
+        test_dates = X.iloc[test_idx].index
 
         rf = RandomForestRegressor(
-            n_estimators=n_estimators,
-            max_depth=None,
-            min_samples_leaf=min_samples_leaf,
-            random_state=random_state,
-            n_jobs=-1,
+            n_estimators=n_estimators, max_depth=None,
+            min_samples_leaf=min_samples_leaf, random_state=random_state, n_jobs=-1,
         )
-        rf.fit(X_train, y_train.values)
+        rf.fit(X_train, y_train_log)
 
         y_hat_train_log = rf.predict(X_train)
-        resid = y_train.values - y_hat_train_log
+        resid = y_train_log - y_hat_train_log
         sigma2 = np.var(resid)
 
         y_hat_test_log = rf.predict(X_test)
         rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
 
-        block = pd.DataFrame({
-            "rv_actual": y_level.iloc[test_idx].values,
+        rows.append(pd.DataFrame({
+            "date": test_dates,
+            "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
-        }, index=X.index[test_idx])
-        all_preds.append(block)
+        }))
         last_importances = rf.feature_importances_
 
-    oos = pd.concat(all_preds).sort_index()
+    oos = pd.concat(rows, ignore_index=True)
     oos["qlike"] = qlike_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
     oos["mse"] = mse_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
+    return oos, last_importances
 
-    importances = pd.Series(last_importances, index=cols).sort_values(ascending=False)
-    return oos, importances
+
+def select_xgb_params(X, y_log, y_level, splits, cols, grid=XGB_GRID):
+    """
+    Task 4.2 -- small fixed-grid hyperparameter selection.
+    Chosen ONCE on the first walk-forward training window (not per split --
+    that would be 100x slower, and a real forecaster doesn't get 100
+    do-overs with hindsight either). Splits that first training window
+    90/10 by time (no shuffling) into a fit slice and a validation tail,
+    scores each grid config by median QLIKE on the tail, keeps the best.
+    """
+    train_idx, _ = splits[0]
+    n = len(train_idx)
+    cut = int(n * 0.9)
+    fit_idx = train_idx[:cut]
+    val_idx = train_idx[cut:]
+
+    X_fit = X.iloc[fit_idx][cols].values
+    y_fit = y_log.iloc[fit_idx].values
+    X_val = X.iloc[val_idx][cols].values
+    y_val_level = y_level.iloc[val_idx].values
+
+    best_params, best_qlike = None, np.inf
+    print("Selecting XGBoost hyperparameters (fixed grid, first training window only):")
+    for params in grid:
+        model = XGBRegressor(**params, subsample=0.8, colsample_bytree=0.8,
+                              random_state=0, n_jobs=-1, verbosity=0)
+        model.fit(X_fit, y_fit)
+
+        resid = y_fit - model.predict(X_fit)
+        sigma2 = np.var(resid)
+        pred_log = model.predict(X_val)
+        pred_level = np.exp(pred_log + sigma2 / 2)
+        score = float(np.median(qlike_loss(y_val_level, pred_level)))
+        print(f"  {params} -> val median QLIKE = {score:.4f}")
+
+        if score < best_qlike:
+            best_qlike = score
+            best_params = params
+
+    print(f"Selected: {best_params}  (val median QLIKE = {best_qlike:.4f})")
+    return best_params
+
+
+def run_walk_forward_xgb(X, y_log, y_level, splits, cols, params):
+    rows = []
+    last_importances = None
+    for train_idx, test_idx in splits:
+        X_train = X.iloc[train_idx][cols].values
+        y_train_log = y_log.iloc[train_idx].values
+        X_test = X.iloc[test_idx][cols].values
+        y_test_level = y_level.iloc[test_idx].values
+        test_dates = X.iloc[test_idx].index
+
+        model = XGBRegressor(**params, subsample=0.8, colsample_bytree=0.8,
+                              random_state=0, n_jobs=-1, verbosity=0)
+        model.fit(X_train, y_train_log)
+
+        y_hat_train_log = model.predict(X_train)
+        resid = y_train_log - y_hat_train_log
+        sigma2 = np.var(resid)
+
+        y_hat_test_log = model.predict(X_test)
+        rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
+
+        rows.append(pd.DataFrame({
+            "date": test_dates,
+            "rv_actual": y_test_level,
+            "rv_forecast": rv_forecast,
+            "log_rv_pred_raw": y_hat_test_log,
+        }))
+        last_importances = model.feature_importances_
+
+    oos = pd.concat(rows, ignore_index=True)
+    oos["qlike"] = qlike_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
+    oos["mse"] = mse_loss(oos["rv_actual"].values, oos["rv_forecast"].values)
+    return oos, last_importances
 
 
 def report(name, oos):
@@ -178,85 +247,97 @@ def r_squared(actual, predicted):
 
 
 def df_to_markdown_table(df):
-    lines = ["| metric | " + " | ".join(df.columns) + " |",
-             "|---" * (len(df.columns) + 1) + "|"]
-    for idx, row in df.iterrows():
-        vals = " | ".join(f"{v:.6g}" for v in row)
-        lines.append(f"| {idx} | {vals} |")
+    cols = list(df.columns)
+    header = "| " + " | ".join(str(c) for c in cols) + " |"
+    sep = "|" + "|".join(["---"] * len(cols)) + "|"
+    lines = [header, sep]
+    for _, row in df.iterrows():
+        lines.append("| " + " | ".join(str(v) for v in row.values) + " |")
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
+    TABLES_DIR.mkdir(parents=True, exist_ok=True)
+
     features = pd.read_parquet("data/processed/features_har_x.parquet")
     rv_target = pd.read_parquet("data/processed/rv_target.parquet")
-
-    X, y_log, y_level = build_modeling_dataset(features, rv_target)
-    print(f"Modeling dataset: {X.shape[0]} rows")
-
-    splits = list(walk_forward_splits(X.index, min_train_end="2017-12-31", test_freq=22))
-    print(f"Walk-forward splits: {len(splits)}")
-
-    TABLES_DIR.mkdir(parents=True, exist_ok=True)
     HAR_X_COLS = list(features.columns)
 
-    # Task 3.2 — HAR-RV
-    oos_har_rv, _ = run_walk_forward(X, y_log, y_level, splits, HAR_RV_COLS)
-    report("HAR-RV", oos_har_rv)
-    oos_har_rv.to_parquet(TABLES_DIR / "har_rv_predictions.parquet")
+    X, y_log, y_level = build_modeling_dataset(features, rv_target)
+    dates = X.index
+    splits = list(walk_forward_splits(dates, min_train_end="2017-12-31", test_freq=22))
 
-    # Task 3.3 — HAR-X
-    oos_har_x, _ = run_walk_forward(X, y_log, y_level, splits, HAR_X_COLS)
-    report("HAR-X", oos_har_x)
-    oos_har_x.to_parquet(TABLES_DIR / "har_x_predictions.parquet")
+    print("Running HAR-RV...")
+    har_rv_oos = run_walk_forward(X, y_log, y_level, splits, HAR_RV_COLS)
+    report("HAR-RV", har_rv_oos)
+    har_rv_oos.to_parquet(TABLES_DIR / "har_rv_predictions.parquet")
 
-    # Task 3.4 — LASSO
-    print("\nRunning LASSO (slower — ~100 splits, each with its own internal CV search) ...")
-    oos_lasso, selection_freq, last_alpha = run_walk_forward_lasso(X, y_log, y_level, splits, HAR_X_COLS)
-    report("LASSO", oos_lasso)
-    oos_lasso.to_parquet(TABLES_DIR / "lasso_predictions.parquet")
-    print(f"\nLASSO alpha (final split): {last_alpha:.6f}")
-    print("\nFeature selection frequency across all 100 splits (non-zero coefficient):")
-    print(selection_freq.sort_values(ascending=False).to_string())
+    print("\nRunning HAR-X...")
+    har_x_oos = run_walk_forward(X, y_log, y_level, splits, HAR_X_COLS)
+    report("HAR-X", har_x_oos)
+    har_x_oos.to_parquet(TABLES_DIR / "har_x_predictions.parquet")
 
-    # Task 3.5 — results table
-    print("\n=== Week 3 Results: HAR-RV vs HAR-X vs LASSO ===")
-    comparison = pd.DataFrame({
-        "HAR-RV": [oos_har_rv["qlike"].mean(), oos_har_rv["qlike"].median(),
-                   oos_har_rv["mse"].mean(), oos_har_rv["mse"].median()],
-        "HAR-X": [oos_har_x["qlike"].mean(), oos_har_x["qlike"].median(),
-                  oos_har_x["mse"].mean(), oos_har_x["mse"].median()],
-        "LASSO": [oos_lasso["qlike"].mean(), oos_lasso["qlike"].median(),
-                  oos_lasso["mse"].mean(), oos_lasso["mse"].median()],
-    }, index=["QLIKE mean", "QLIKE median", "MSE mean", "MSE median"])
-    print(comparison.to_string())
+    print("\nRunning LASSO...")
+    lasso_oos, selection_counts = run_walk_forward_lasso(X, y_log, y_level, splits, HAR_X_COLS)
+    report("LASSO", lasso_oos)
+    lasso_oos.to_parquet(TABLES_DIR / "lasso_predictions.parquet")
+    print("LASSO feature selection frequency (out of 100 splits):")
+    for feat, count in selection_counts.most_common():
+        print(f"  {feat}: {count}")
 
-    comparison.to_csv(TABLES_DIR / "week3_results.csv")
+    week3_table = pd.DataFrame([
+        {"model": "HAR-RV", "qlike_mean": har_rv_oos["qlike"].mean(), "qlike_median": har_rv_oos["qlike"].median(),
+         "mse_mean": har_rv_oos["mse"].mean(), "mse_median": har_rv_oos["mse"].median()},
+        {"model": "HAR-X", "qlike_mean": har_x_oos["qlike"].mean(), "qlike_median": har_x_oos["qlike"].median(),
+         "mse_mean": har_x_oos["mse"].mean(), "mse_median": har_x_oos["mse"].median()},
+        {"model": "LASSO", "qlike_mean": lasso_oos["qlike"].mean(), "qlike_median": lasso_oos["qlike"].median(),
+         "mse_mean": lasso_oos["mse"].mean(), "mse_median": lasso_oos["mse"].median()},
+    ])
+    print("\nWeek 3 results table:")
+    print(week3_table.to_string(index=False))
+    week3_table.to_csv(TABLES_DIR / "week3_results.csv", index=False)
     with open(TABLES_DIR / "week3_results.md", "w") as f:
-        f.write("# Week 3 Results — HAR-RV vs HAR-X vs LASSO\n\n")
-        f.write(df_to_markdown_table(comparison))
-        f.write("\n")
-    print(f"\nSaved -> {TABLES_DIR / 'week3_results.csv'} and .md")
+        f.write(df_to_markdown_table(week3_table))
 
-    # Task 3.6 — OOS R^2 sanity check
-    print("\n=== Task 3.6: OOS R\u00b2 sanity check ===")
-    for name, oos in [("HAR-RV", oos_har_rv), ("HAR-X", oos_har_x), ("LASSO", oos_lasso)]:
-        actual_log = np.log(oos["rv_actual"].values + 1e-8)
-        r2_log_raw = r_squared(actual_log, oos["log_rv_pred_raw"].values)
-        r2_level = r_squared(oos["rv_actual"].values, oos["rv_forecast"].values)
-        print(f"  {name}: R\u00b2 (raw log-RV fit) = {r2_log_raw:.4f}   R\u00b2 (level RV, QLIKE-corrected) = {r2_level:.4f}")
-
-    var_log_chisq1 = (np.pi ** 2) / 2
+    var_log_chisq1 = np.pi ** 2 / 2
     var_log_rv_actual = np.var(np.log(rv_target["RV"].values + 1e-8))
     max_possible_r2 = 1 - var_log_chisq1 / var_log_rv_actual
     print(f"\nNoise ceiling check: Var(log RV), full sample = {var_log_rv_actual:.4f}")
-    print(f"Theoretical max R\u00b2 given the squared-return proxy's own noise: {max_possible_r2:.4f}")
+    print(f"Theoretical max R² given the squared-return proxy's own noise: {max_possible_r2:.4f}")
 
-    # Task 4.1 — Random Forest
-    print("\nRunning Random Forest (slower — 500 trees x 100 splits, expect a few minutes) ...")
-    oos_rf, importances = run_walk_forward_rf(X, y_log, y_level, splits, HAR_X_COLS)
-    report("Random Forest", oos_rf)
-    oos_rf.to_parquet(TABLES_DIR / "rf_predictions.parquet")
-    r2_rf = r_squared(np.log(oos_rf["rv_actual"].values + 1e-8), oos_rf["log_rv_pred_raw"].values)
-    print(f"  R\u00b2 (raw log-RV fit) = {r2_rf:.4f}  (ceiling: {max_possible_r2:.4f})")
+    for name, oos in [("HAR-RV", har_rv_oos), ("HAR-X", har_x_oos), ("LASSO", lasso_oos)]:
+        log_actual = np.log(oos["rv_actual"].values + 1e-8)
+        log_pred = oos["log_rv_pred_raw"].values
+        r2 = r_squared(log_actual, log_pred)
+        print(f"{name} R² (raw log-RV fit) = {r2:.4f}  (ceiling: {max_possible_r2:.4f})")
+
+    print("\nRunning Random Forest (slower -- 500 trees x 100 splits, expect a few minutes) ...")
+    rf_oos, rf_importances = run_walk_forward_rf(X, y_log, y_level, splits, HAR_X_COLS)
+    report("Random Forest", rf_oos)
+    rf_oos.to_parquet(TABLES_DIR / "rf_predictions.parquet")
+
+    rf_log_actual = np.log(rf_oos["rv_actual"].values + 1e-8)
+    rf_log_pred = rf_oos["log_rv_pred_raw"].values
+    rf_r2 = r_squared(rf_log_actual, rf_log_pred)
+    print(f"R² (raw log-RV fit) = {rf_r2:.4f}  (ceiling: {max_possible_r2:.4f})")
+
+    rf_imp = pd.Series(rf_importances, index=HAR_X_COLS).sort_values(ascending=False)
     print("\nRF feature importances (final split, top 10):")
-    print(importances.head(10).to_string())
+    print(rf_imp.head(10).to_string())
+
+    print("\nSelecting XGBoost hyperparameters (small fixed grid, no Optuna) ...")
+    best_xgb_params = select_xgb_params(X, y_log, y_level, splits, HAR_X_COLS)
+
+    print("\nRunning XGBoost (100 splits, fixed params) ...")
+    xgb_oos, xgb_importances = run_walk_forward_xgb(X, y_log, y_level, splits, HAR_X_COLS, best_xgb_params)
+    report("XGBoost", xgb_oos)
+    xgb_oos.to_parquet(TABLES_DIR / "xgb_predictions.parquet")
+
+    xgb_log_actual = np.log(xgb_oos["rv_actual"].values + 1e-8)
+    xgb_log_pred = xgb_oos["log_rv_pred_raw"].values
+    xgb_r2 = r_squared(xgb_log_actual, xgb_log_pred)
+    print(f"R² (raw log-RV fit) = {xgb_r2:.4f}  (ceiling: {max_possible_r2:.4f})")
+
+    xgb_imp = pd.Series(xgb_importances, index=HAR_X_COLS).sort_values(ascending=False)
+    print("\nXGBoost feature importances (final split, top 10):")
+    print(xgb_imp.head(10).to_string())
