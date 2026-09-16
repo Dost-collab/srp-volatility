@@ -3,6 +3,8 @@ src/models.py
 Task 3.2-3.6 — HAR-RV, HAR-X, LASSO walk-forward models + comparison table.
 Task 4.1 — Random Forest walk-forward.
 Task 4.2 — XGBoost walk-forward, small fixed hyperparameter grid (no Optuna).
+Fix 2026-09-16 - log-RV to RV conversion now uses a holdout smearing factor
+(Duan 1983), the same rule for all 5 models, instead of exp(sigma^2 / 2).
 """
 import numpy as np
 import pandas as pd
@@ -30,6 +32,51 @@ XGB_GRID = [
 ]
 
 
+def holdout_smearing(fit_predict, X_train, y_train_log, holdout=0.10, **model_args):
+    """
+    Duan (1983) smearing factor, measured on data the model did not train on.
+    Fit on the first 90% of the training window, predict the last 10%,
+    return mean(exp(actual log-RV - predicted log-RV)) on that 10%.
+    RV forecast = exp(predicted log-RV) * this factor. Same rule for all 5 models.
+    """
+    cut = int(len(y_train_log) * (1 - holdout))
+    y_hat_tail = fit_predict(X_train[:cut], y_train_log[:cut], X_train[cut:], **model_args)
+    resid = y_train_log[cut:] - y_hat_tail
+    factor = float(np.mean(np.exp(resid)))
+    assert np.isfinite(factor) and factor > 0, f"Bad smearing factor: {factor}"
+    return factor
+
+
+def ols_fit_predict(X_fit, y_fit, X_pred):
+    results = sm.OLS(y_fit, sm.add_constant(X_fit, has_constant="add")).fit()
+    return results.predict(sm.add_constant(X_pred, has_constant="add"))
+
+
+def lasso_fit_predict(X_fit, y_fit, X_pred):
+    scaler = StandardScaler().fit(X_fit)
+    lasso = LassoCV(cv=TimeSeriesSplit(5), max_iter=10000, random_state=0)
+    lasso.fit(scaler.transform(X_fit), y_fit)
+    return lasso.predict(scaler.transform(X_pred))
+
+
+def rf_fit_predict(X_fit, y_fit, X_pred, n_estimators, min_samples_leaf, random_state):
+    rf = RandomForestRegressor(
+        n_estimators=n_estimators, max_depth=None,
+        min_samples_leaf=min_samples_leaf, random_state=random_state, n_jobs=-1,
+    )
+    rf.fit(X_fit, y_fit)
+    return rf.predict(X_pred)
+
+
+def xgb_fit_predict(X_fit, y_fit, X_pred, params):
+    model = XGBRegressor(
+        **params, subsample=0.8, colsample_bytree=0.8,
+        random_state=0, n_jobs=-1, verbosity=0,
+    )
+    model.fit(X_fit, y_fit)
+    return model.predict(X_pred)
+
+
 def fit_har_ols(y_train, X_train, cols):
     X_ = sm.add_constant(X_train[cols].values, has_constant="add")
     model = sm.OLS(y_train.values, X_)
@@ -38,10 +85,7 @@ def fit_har_ols(y_train, X_train, cols):
 
 def predict_har_ols(results, X_test, cols):
     X_ = sm.add_constant(X_test[cols].values, has_constant="add")
-    y_hat_log = results.predict(X_)
-    sigma2 = results.mse_resid
-    rv_forecast = np.exp(y_hat_log + sigma2 / 2)
-    return y_hat_log, rv_forecast
+    return results.predict(X_)
 
 
 def fit_har_rv(y_train, X_train):
@@ -61,13 +105,16 @@ def run_walk_forward(X, y_log, y_level, splits, cols):
         test_dates = X.iloc[test_idx].index
 
         results = fit_har_ols(y_train_log, X_train, cols)
-        y_hat_test_log, rv_forecast = predict_har_ols(results, X_test, cols)
+        y_hat_test_log = predict_har_ols(results, X_test, cols)
+        factor = holdout_smearing(ols_fit_predict, X_train[cols].values, y_train_log.values)
+        rv_forecast = np.exp(y_hat_test_log) * factor
 
         rows.append(pd.DataFrame({
             "date": test_dates,
             "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
+            "smear_factor": factor,
         }))
 
     oos = pd.concat(rows, ignore_index=True)
@@ -97,20 +144,16 @@ def run_walk_forward_lasso(X, y_log, y_level, splits, cols):
         for i in nonzero:
             selection_counts[cols[i]] += 1
 
-        y_hat_train_log = lasso.predict(X_train)
-        resid = y_train_log - y_hat_train_log
-        k = len(nonzero) + 1
-        n = len(y_train_log)
-        sigma2 = np.sum(resid ** 2) / max(n - k, 1)
-
         y_hat_test_log = lasso.predict(X_test)
-        rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
+        factor = holdout_smearing(lasso_fit_predict, X_train_raw, y_train_log)
+        rv_forecast = np.exp(y_hat_test_log) * factor
 
         rows.append(pd.DataFrame({
             "date": test_dates,
             "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
+            "smear_factor": factor,
         }))
 
     oos = pd.concat(rows, ignore_index=True)
@@ -136,18 +179,20 @@ def run_walk_forward_rf(X, y_log, y_level, splits, cols, n_estimators=500,
         )
         rf.fit(X_train, y_train_log)
 
-        y_hat_train_log = rf.predict(X_train)
-        resid = y_train_log - y_hat_train_log
-        sigma2 = np.var(resid)
-
         y_hat_test_log = rf.predict(X_test)
-        rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
+        factor = holdout_smearing(
+            rf_fit_predict, X_train, y_train_log,
+            n_estimators=n_estimators, min_samples_leaf=min_samples_leaf,
+            random_state=random_state,
+        )
+        rv_forecast = np.exp(y_hat_test_log) * factor
 
         rows.append(pd.DataFrame({
             "date": test_dates,
             "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
+            "smear_factor": factor,
         }))
         last_importances = rf.feature_importances_
 
@@ -180,14 +225,9 @@ def select_xgb_params(X, y_log, y_level, splits, cols, grid=XGB_GRID):
     best_params, best_qlike = None, np.inf
     print("Selecting XGBoost hyperparameters (fixed grid, first training window only):")
     for params in grid:
-        model = XGBRegressor(**params, subsample=0.8, colsample_bytree=0.8,
-                              random_state=0, n_jobs=-1, verbosity=0)
-        model.fit(X_fit, y_fit)
-
-        resid = y_fit - model.predict(X_fit)
-        sigma2 = np.var(resid)
-        pred_log = model.predict(X_val)
-        pred_level = np.exp(pred_log + sigma2 / 2)
+        factor = holdout_smearing(xgb_fit_predict, X_fit, y_fit, params=params)
+        pred_log = xgb_fit_predict(X_fit, y_fit, X_val, params)
+        pred_level = np.exp(pred_log) * factor
         score = float(np.median(qlike_loss(y_val_level, pred_level)))
         print(f"  {params} -> val median QLIKE = {score:.4f}")
 
@@ -213,18 +253,16 @@ def run_walk_forward_xgb(X, y_log, y_level, splits, cols, params):
                               random_state=0, n_jobs=-1, verbosity=0)
         model.fit(X_train, y_train_log)
 
-        y_hat_train_log = model.predict(X_train)
-        resid = y_train_log - y_hat_train_log
-        sigma2 = np.var(resid)
-
         y_hat_test_log = model.predict(X_test)
-        rv_forecast = np.exp(y_hat_test_log + sigma2 / 2)
+        factor = holdout_smearing(xgb_fit_predict, X_train, y_train_log, params=params)
+        rv_forecast = np.exp(y_hat_test_log) * factor
 
         rows.append(pd.DataFrame({
             "date": test_dates,
             "rv_actual": y_test_level,
             "rv_forecast": rv_forecast,
             "log_rv_pred_raw": y_hat_test_log,
+            "smear_factor": factor,
         }))
         last_importances = model.feature_importances_
 
@@ -238,6 +276,8 @@ def report(name, oos):
     print(f"\n{name}:")
     print(f"  OOS QLIKE: mean={oos['qlike'].mean():.4f}  median={oos['qlike'].median():.4f}")
     print(f"  OOS MSE:   mean={oos['mse'].mean():.8f}  median={oos['mse'].median():.8f}")
+    sf = oos["smear_factor"]
+    print(f"  Smearing factor: median={sf.median():.2f}  min={sf.min():.2f}  max={sf.max():.2f}")
 
 
 def r_squared(actual, predicted):
