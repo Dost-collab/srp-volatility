@@ -14,7 +14,11 @@ log forecast, so it does not change any feature's SHAP value.
 
 TreeSHAP (Lundberg et al. 2020) is computed with XGBoost's built-in
 routine (pred_contribs=True).
+Update 2026-09-16: features are logs and VIX is its level as implied
+variance (rebuild_features.py). XGBoost settings are read from
+xgb_best_params.json, written by models.py, so they cannot drift apart.
 """
+import json
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -28,12 +32,8 @@ from evaluate import walk_forward_splits, build_modeling_dataset
 FIG_DIR = Path("reports/figures/shap")
 TABLES_DIR = Path("reports/tables")
 
-# Selected in Task 4.2 (models.py run of 2026-09-16). All other settings
-# below must stay identical to run_walk_forward_xgb in models.py.
-BEST_PARAMS = {"max_depth": 3, "learning_rate": 0.05, "n_estimators": 300}
-
 ASSET_NAMES = {"^GSPC": "S&P 500", "GC=F": "Gold", "CL=F": "WTI oil",
-               "DX-Y.NYB": "Dollar index", "^TNX": "10Y yield", "^VIX": "VIX"}
+               "DX-Y.NYB": "Dollar index", "^TNX": "10Y yield", "^VIX": "VIX level"}
 LAG_NAMES = {"d": "daily", "w": "weekly", "m": "monthly"}
 COLOR_SPX = "#2a78d6"
 COLOR_INTER = "#eb6834"
@@ -60,7 +60,13 @@ if __name__ == "__main__":
     print(f"OOS:   {oos_dates[0].date()} to {oos_dates[-1].date()} ({len(oos_idx)} rows)")
     assert train_dates[-1] < oos_dates[0], "Look-ahead: training overlaps the OOS period!"
 
-    model = XGBRegressor(**BEST_PARAMS, subsample=0.8, colsample_bytree=0.8,
+    # Settings selected in Task 4.2 (saved by models.py). All other settings
+    # below must stay identical to run_walk_forward_xgb in models.py.
+    with open(TABLES_DIR / "xgb_best_params.json") as f:
+        best_params = json.load(f)["all_18_columns"]
+    print(f"XGBoost settings: {best_params}")
+
+    model = XGBRegressor(**best_params, subsample=0.8, colsample_bytree=0.8,
                          random_state=0, n_jobs=-1, verbosity=0)
     model.fit(X_train, y_train)
 
@@ -118,7 +124,7 @@ if __name__ == "__main__":
             label="S&P 500 own lags")
     ax.barh(ypos[~is_spx], values[~is_spx], height=0.72, color=COLOR_INTER,
             hatch="///", edgecolor="white", linewidth=0,
-            label="Intermarket (gold, oil, dollar, 10Y yield, VIX)")
+            label="Intermarket (gold, oil, dollar, 10Y yield, VIX level)")
     ax.set_yticks(ypos)
     ax.set_yticklabels(labels)
     ax.set_xlabel("Mean |SHAP value| (average push on the log-RV forecast)")
@@ -127,10 +133,10 @@ if __name__ == "__main__":
     ax.spines[["top", "right"]].set_visible(False)
     ax.grid(axis="x", color="#e3e3e3", linewidth=0.8)
     ax.set_axisbelow(True)
-    ax.legend(loc="lower right", frameon=False)
+    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.09), ncol=2, frameon=False)
     fig.tight_layout()
     out_path = FIG_DIR / "shap_bar_xgb.png"
-    fig.savefig(out_path, dpi=300)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"\nSaved -> {out_path}")
     print(f"Saved -> {TABLES_DIR / 'shap_mean_abs.csv'}")

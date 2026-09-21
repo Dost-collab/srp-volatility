@@ -1,0 +1,12 @@
+{
+  "all_18_columns": {
+    "max_depth": 3,
+    "learning_rate": 0.05,
+    "n_estimators": 300
+  },
+  "sp500_3_columns": {
+    "max_depth": 3,
+    "learning_rate": 0.05,
+    "n_estimators": 300
+  }
+}

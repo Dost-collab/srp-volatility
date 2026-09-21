@@ -5,7 +5,11 @@ Task 4.1 — Random Forest walk-forward.
 Task 4.2 — XGBoost walk-forward, small fixed hyperparameter grid (no Optuna).
 Fix 2026-09-16 - log-RV to RV conversion now uses a holdout smearing factor
 (Duan 1983), the same rule for all 5 models, instead of exp(sigma^2 / 2).
+Update 2026-09-16 (student decisions) - features are now logs, and VIX enters
+as implied variance (see rebuild_features.py). Added XGBoost on the 3 S&P 500
+columns only (ablation). XGBoost settings are saved to xgb_best_params.json.
 """
+import json
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
@@ -381,3 +385,23 @@ if __name__ == "__main__":
     xgb_imp = pd.Series(xgb_importances, index=HAR_X_COLS).sort_values(ascending=False)
     print("\nXGBoost feature importances (final split, top 10):")
     print(xgb_imp.head(10).to_string())
+
+    # Ablation (student decision 2026-09-16): the same XGBoost procedure on the
+    # 3 S&P 500 columns only. XGBoost vs this model isolates what the 15
+    # intermarket columns add inside a tree model.
+    print("\nSelecting XGBoost hyperparameters for the S&P-only ablation (same grid, same rule) ...")
+    best_xgb_spx_params = select_xgb_params(X, y_log, y_level, splits, HAR_RV_COLS)
+
+    print("\nRunning XGBoost on the 3 S&P 500 columns only (100 splits) ...")
+    xgb_spx_oos, _ = run_walk_forward_xgb(X, y_log, y_level, splits, HAR_RV_COLS, best_xgb_spx_params)
+    report("XGBoost (S&P lags only)", xgb_spx_oos)
+    xgb_spx_oos.to_parquet(TABLES_DIR / "xgb_spx_predictions.parquet")
+
+    xgb_spx_log_actual = np.log(xgb_spx_oos["rv_actual"].values + 1e-8)
+    xgb_spx_r2 = r_squared(xgb_spx_log_actual, xgb_spx_oos["log_rv_pred_raw"].values)
+    print(f"R2 (raw log-RV fit) = {xgb_spx_r2:.4f}  (ceiling: {max_possible_r2:.4f})")
+
+    with open(TABLES_DIR / "xgb_best_params.json", "w") as f:
+        json.dump({"all_18_columns": best_xgb_params,
+                   "sp500_3_columns": best_xgb_spx_params}, f, indent=2)
+    print(f"\nSaved XGBoost settings -> {TABLES_DIR / 'xgb_best_params.json'}")

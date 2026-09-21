@@ -2,6 +2,10 @@
 Task 4.4 - Diebold-Mariano tests on QLIKE loss differentials.
 Uses the qlike column already saved in each model's *_predictions.parquet
 file (same inputs as Task 4.3). No retraining.
+Update 2026-09-16: two pre-specified ablation comparisons added (decided
+before the rerun, not after seeing results), and the nested-model caveat
+text corrected (standard DM is typically conservative for nested models,
+not over-rejecting).
 """
 
 from pathlib import Path
@@ -18,6 +22,7 @@ MODEL_FILES = {
     "LASSO": "lasso_predictions.parquet",
     "Random Forest": "rf_predictions.parquet",
     "XGBoost": "xgb_predictions.parquet",
+    "XGBoost (S&P only)": "xgb_spx_predictions.parquet",
 }
 
 # (baseline, challenger) pairs. A positive mean loss differential means
@@ -27,12 +32,18 @@ COMPARISONS = [
     ("HAR-X", "LASSO"),
     ("HAR-X", "Random Forest"),
     ("HAR-X", "XGBoost"),
+    # Ablation: does the intermarket block help INSIDE a tree model?
+    ("XGBoost (S&P only)", "XGBoost"),
+    # Ablation: does tree flexibility help with S&P information only?
+    ("HAR-RV", "XGBoost (S&P only)"),
 ]
 
-# HAR-RV is nested inside HAR-X (HAR-RV = HAR-X with intermarket
-# coefficients forced to zero). Clark & West (2007): plain DM can
-# over-reject in this case. Flag it, don't hide it.
-NESTED_PAIRS = {("HAR-RV", "HAR-X")}
+# Nested pairs: the smaller model uses a subset of the larger model's
+# inputs (HAR-RV = HAR-X with the intermarket coefficients set to zero;
+# the S&P-only XGBoost drops the 15 intermarket columns). Under nesting the
+# DM statistic's distribution is non-standard (Clark & McCracken 2001;
+# Clark & West 2007), and the usual test is typically conservative. Flag it.
+NESTED_PAIRS = {("HAR-RV", "HAR-X"), ("XGBoost (S&P only)", "XGBoost")}
 
 
 def load_qlike(name, filename):
@@ -107,22 +118,33 @@ def main():
         cells = []
         for c in cols:
             v = row[c]
-            cells.append(f"{v:.4f}" if isinstance(v, (float, np.floating)) else str(v))
+            if not isinstance(v, (float, np.floating)):
+                cells.append(str(v))
+            elif c == "p-value" and v < 0.0001:
+                cells.append("<0.0001")
+            elif v != 0 and abs(v) < 0.001:
+                cells.append(f"{v:.3e}")
+            else:
+                cells.append(f"{v:.4f}")
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
-        "**Caveat:** the HAR-RV vs HAR-X comparison is a nested-model "
-        "comparison (HAR-RV is HAR-X with the intermarket coefficients set "
-        "to zero). Clark and West (2007) show the standard DM test can "
-        "over-reject in this case. Treat that row's p-value as indicative, "
-        "not definitive, and say so explicitly in Chapter 5."
+        "**Caveat (nested rows):** in HAR-RV vs HAR-X and in XGBoost (S&P only) "
+        "vs XGBoost, the smaller model uses a subset of the larger model's "
+        "inputs. Under nesting the DM statistic does not follow the standard "
+        "normal distribution (Clark and McCracken 2001; Clark and West 2007, "
+        "whose results are for linear models and squared-error loss), and the "
+        "usual test is typically conservative: it can miss a real gain from "
+        "the extra inputs. Treat those p-values as indicative, not definitive, "
+        "and say so explicitly in Chapter 5."
     )
     md_path.write_text("\n".join(lines), encoding="utf-8")
 
     print(f"Wrote {csv_path}")
     print(f"Wrote {md_path}")
     print()
-    print(results.to_string(index=False))
+    with pd.option_context("display.width", 250, "display.max_columns", 20):
+        print(results.to_string(index=False))
 
 
 if __name__ == "__main__":

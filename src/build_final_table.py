@@ -1,6 +1,10 @@
 """
-Task 4.3 — merge all 5 models' saved OOS predictions into one results table.
+Task 4.3 - merge all saved OOS predictions into one results table.
 Reads only the already-saved *_predictions.parquet files. No retraining.
+Update 2026-09-16: adds the S&P-only XGBoost ablation row, and small numbers
+(the MSE columns) are now written in scientific notation instead of 0.0000.
+Evaluation is out-of-sample only; in-sample QLIKE was cut (student decision
+2026-09-16).
 """
 
 from pathlib import Path
@@ -18,13 +22,14 @@ LOG_EPS = 1e-8
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TABLES_DIR = REPO_ROOT / "reports" / "tables"
 
-# Model ladder order, locked in the 7-week plan.
+# Model ladder order, locked in the 7-week plan, plus the ablation row.
 MODEL_FILES = {
     "HAR-RV": "har_rv_predictions.parquet",
     "HAR-X": "har_x_predictions.parquet",
     "LASSO": "lasso_predictions.parquet",
     "Random Forest": "rf_predictions.parquet",
     "XGBoost": "xgb_predictions.parquet",
+    "XGBoost (S&P only)": "xgb_spx_predictions.parquet",
 }
 
 REQUIRED_COLUMNS = {"date", "rv_actual", "rv_forecast", "log_rv_pred_raw", "qlike", "mse"}
@@ -55,7 +60,17 @@ def compute_row(name: str, df: pd.DataFrame) -> dict:
         "OOS MSE (mean)": df["mse"].mean(),
         "Raw log-RV R2": r2,
         "% of noise ceiling": 100 * r2 / NOISE_CEILING_R2,
+        "Smearing factor (median)": df["smear_factor"].median(),
     }
+
+
+def fmt(v):
+    """4 decimals normally; scientific notation for tiny or huge numbers."""
+    if not isinstance(v, (float, np.floating)):
+        return str(v)
+    if v != 0 and (abs(v) < 0.001 or abs(v) >= 1e6):
+        return f"{v:.3e}"
+    return f"{v:.4f}"
 
 
 def main():
@@ -79,8 +94,12 @@ def main():
     results = pd.DataFrame(rows)
 
     har_rv_median_qlike = results.loc[results["Model"] == "HAR-RV", "OOS QLIKE (median)"].iloc[0]
+    har_rv_mean_qlike = results.loc[results["Model"] == "HAR-RV", "OOS QLIKE (mean)"].iloc[0]
     results["% QLIKE improvement vs HAR-RV (median)"] = (
         100 * (har_rv_median_qlike - results["OOS QLIKE (median)"]) / har_rv_median_qlike
+    )
+    results["% QLIKE improvement vs HAR-RV (mean)"] = (
+        100 * (har_rv_mean_qlike - results["OOS QLIKE (mean)"]) / har_rv_mean_qlike
     )
 
     TABLES_DIR.mkdir(parents=True, exist_ok=True)
@@ -91,21 +110,21 @@ def main():
 
     # Build markdown table by hand (no extra dependency like tabulate).
     cols = list(results.columns)
-    lines = ["# Final Results — All 5 Models (Task 4.3)", ""]
+    lines = ["# Final Results - 5 Models + S&P-only XGBoost Ablation (Task 4.3)", "",
+             f"Out-of-sample only: {len(reference_dates)} days, "
+             f"{reference_dates.iloc[0].date()} to {reference_dates.iloc[-1].date()}. "
+             "Log features; VIX as implied variance.", ""]
     lines.append("| " + " | ".join(cols) + " |")
     lines.append("|" + "|".join(["---"] * len(cols)) + "|")
     for _, row in results.iterrows():
-        cells = []
-        for c in cols:
-            v = row[c]
-            cells.append(f"{v:.4f}" if isinstance(v, (float, np.floating)) else str(v))
-        lines.append("| " + " | ".join(cells) + " |")
+        lines.append("| " + " | ".join(fmt(row[c]) for c in cols) + " |")
     md_path.write_text("\n".join(lines), encoding="utf-8")
 
     print(f"Wrote {csv_path}")
     print(f"Wrote {md_path}")
     print()
-    print(results.to_string(index=False))
+    with pd.option_context("display.width", 250, "display.max_columns", 20):
+        print(results.to_string(index=False))
 
 
 if __name__ == "__main__":
