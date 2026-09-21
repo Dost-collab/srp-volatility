@@ -5,6 +5,8 @@ Update 2026-09-16: adds the S&P-only XGBoost ablation row, and small numbers
 (the MSE columns) are now written in scientific notation instead of 0.0000.
 Evaluation is out-of-sample only; in-sample QLIKE was cut (student decision
 2026-09-16).
+Update 2026-09-21: adds the POST-HOC "HAR-RV + VIX" decomposition row
+(decompose_vix.py), chosen after seeing the pre-specified results.
 """
 
 from pathlib import Path
@@ -30,6 +32,7 @@ MODEL_FILES = {
     "Random Forest": "rf_predictions.parquet",
     "XGBoost": "xgb_predictions.parquet",
     "XGBoost (S&P only)": "xgb_spx_predictions.parquet",
+    "HAR-RV + VIX (post-hoc)": "har_vix_predictions.parquet",
 }
 
 REQUIRED_COLUMNS = {"date", "rv_actual", "rv_forecast", "log_rv_pred_raw", "qlike", "mse"}
@@ -110,10 +113,11 @@ def main():
 
     # Build markdown table by hand (no extra dependency like tabulate).
     cols = list(results.columns)
-    lines = ["# Final Results - 5 Models + S&P-only XGBoost Ablation (Task 4.3)", "",
+    lines = ["# Final Results - 5 Models + 2 Decomposition Models (Task 4.3)", "",
              f"Out-of-sample only: {len(reference_dates)} days, "
              f"{reference_dates.iloc[0].date()} to {reference_dates.iloc[-1].date()}. "
-             "Log features; VIX as implied variance.", ""]
+             "Log features; VIX as implied variance. The post-hoc row was added "
+             "after seeing the pre-specified results.", ""]
     lines.append("| " + " | ".join(cols) + " |")
     lines.append("|" + "|".join(["---"] * len(cols)) + "|")
     for _, row in results.iterrows():

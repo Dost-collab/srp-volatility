@@ -6,6 +6,9 @@ Update 2026-09-16: two pre-specified ablation comparisons added (decided
 before the rerun, not after seeing results), and the nested-model caveat
 text corrected (standard DM is typically conservative for nested models,
 not over-rejecting).
+Update 2026-09-21: two POST-HOC rows for the HAR-RV + VIX decomposition model
+(decompose_vix.py), added after seeing the pre-specified results. They are
+flagged in their own column and in the notes.
 """
 
 from pathlib import Path
@@ -23,6 +26,7 @@ MODEL_FILES = {
     "Random Forest": "rf_predictions.parquet",
     "XGBoost": "xgb_predictions.parquet",
     "XGBoost (S&P only)": "xgb_spx_predictions.parquet",
+    "HAR-RV + VIX": "har_vix_predictions.parquet",
 }
 
 # (baseline, challenger) pairs. A positive mean loss differential means
@@ -36,14 +40,20 @@ COMPARISONS = [
     ("XGBoost (S&P only)", "XGBoost"),
     # Ablation: does tree flexibility help with S&P information only?
     ("HAR-RV", "XGBoost (S&P only)"),
+    # POST-HOC decomposition (added 2026-09-21, after seeing the results above):
+    # does the VIX level help, and do the other four assets add anything beyond it?
+    ("HAR-RV", "HAR-RV + VIX"),
+    ("HAR-RV + VIX", "HAR-X"),
 ]
+POST_HOC_PAIRS = {("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X")}
 
 # Nested pairs: the smaller model uses a subset of the larger model's
 # inputs (HAR-RV = HAR-X with the intermarket coefficients set to zero;
 # the S&P-only XGBoost drops the 15 intermarket columns). Under nesting the
 # DM statistic's distribution is non-standard (Clark & McCracken 2001;
 # Clark & West 2007), and the usual test is typically conservative. Flag it.
-NESTED_PAIRS = {("HAR-RV", "HAR-X"), ("XGBoost (S&P only)", "XGBoost")}
+NESTED_PAIRS = {("HAR-RV", "HAR-X"), ("XGBoost (S&P only)", "XGBoost"),
+                ("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X")}
 
 
 def load_qlike(name, filename):
@@ -101,6 +111,7 @@ def main():
             "Significant at 5%": significant,
             "Better model (by sign)": better,
             "Nested comparison (caveat applies)": "yes" if (baseline, challenger) in NESTED_PAIRS else "no",
+            "Pre-specified": "no (post-hoc)" if (baseline, challenger) in POST_HOC_PAIRS else "yes",
         })
 
     results = pd.DataFrame(rows)
@@ -129,14 +140,21 @@ def main():
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
-        "**Caveat (nested rows):** in HAR-RV vs HAR-X and in XGBoost (S&P only) "
-        "vs XGBoost, the smaller model uses a subset of the larger model's "
-        "inputs. Under nesting the DM statistic does not follow the standard "
-        "normal distribution (Clark and McCracken 2001; Clark and West 2007, "
+        "**Caveat (nested rows):** in each row marked nested, the smaller "
+        "model uses a subset of the larger model's inputs. Under nesting "
+        "the DM statistic does not follow the standard normal distribution "
+        "(Clark and McCracken 2001; Clark and West 2007, "
         "whose results are for linear models and squared-error loss), and the "
         "usual test is typically conservative: it can miss a real gain from "
         "the extra inputs. Treat those p-values as indicative, not definitive, "
         "and say so explicitly in Chapter 5."
+    )
+    lines.append("")
+    lines.append(
+        "**Post-hoc rows:** the two HAR-RV + VIX comparisons were added after "
+        "the six pre-specified comparisons had been run and the SHAP results "
+        "seen. They describe where HAR-X's gain comes from; they are not part "
+        "of the pre-specified test set, so read their p-values more cautiously."
     )
     md_path.write_text("\n".join(lines), encoding="utf-8")
 
