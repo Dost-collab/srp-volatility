@@ -6,7 +6,9 @@ Last data jobs before writing (2026-09-21). Reads saved files only; no models.
    starts in October 2000, and which panel dates were dropped when returns were built.
 2. Descriptive statistics table for Ch.4 (Task 6.1), over the modelling sample.
 3. Figure 1: S&P 500 log-RV target, 2000-2026, crises shaded, OOS start marked.
-4. Figure 2: out-of-sample improvement in mean QLIKE over HAR-RV, all 7 models.
+4. Figure 2: out-of-sample improvement in mean QLIKE over HAR-RV, all 8 models.
+   Update 2026-10-08 (draft-7 review): Figure 1 labels say "variance proxy", not
+   "realized variance"; Figure 2 includes the post-hoc HAR-X ex-VIX model.
    Significance is reported in dm_tests.md, not as stars: the pre-specified DM tests
    do not share one reference model, and adding extra tests only for a chart would
    be the "fishing for stars" problem from Task 1.2.
@@ -88,14 +90,14 @@ if __name__ == "__main__":
         ax.axvspan(pd.Timestamp(start), pd.Timestamp(end), color="#ececea", zorder=0)
         ax.text(pd.Timestamp(start), 1.0, label, transform=ax.get_xaxis_transform(),
                 va="bottom", fontsize=8, color="#52514e")
-    ax.plot(y.index, y.values, color=GRAY, linewidth=0.3, alpha=0.6, label="Daily log-RV")
+    ax.plot(y.index, y.values, color=GRAY, linewidth=0.3, alpha=0.6, label="Daily log variance proxy")
     ax.plot(y.index, y.rolling(22).mean(), color=BLUE, linewidth=1.5,
             label="22-day moving average")
     ax.axvline(OOS_START, color="#52514e", linewidth=1)
     ax.text(OOS_START, 0.03, "  out-of-sample from 2018", transform=ax.get_xaxis_transform(),
             fontsize=8, color="#52514e")
-    ax.set_ylabel("log(RV + 1e-8)")
-    ax.set_title("S&P 500 daily log realized variance (squared-return proxy)", loc="left", pad=16)
+    ax.set_ylabel("log(squared return + 1e-8)")
+    ax.set_title("S&P 500 daily log variance proxy (squared daily return)", loc="left", pad=16)
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(loc="upper left", bbox_to_anchor=(0, -0.1), ncol=2, frameon=False)
     fig.tight_layout()
@@ -105,11 +107,11 @@ if __name__ == "__main__":
     # 4. Figure 2: improvement in mean QLIKE over HAR-RV
     res = pd.read_csv(TABLES / "final_results.csv").set_index("Model")
     order = ["HAR-RV", "HAR-X", "LASSO", "Random Forest", "XGBoost",
-             "XGBoost (S&P only)", "HAR-RV + VIX (post-hoc)"]
+             "XGBoost (S&P only)", "HAR-RV + VIX (post-hoc)", "HAR-X ex-VIX (post-hoc)"]
     assert set(order) == set(res.index), f"Unexpected models: {sorted(res.index)}"
     imp = res.loc[order, "% QLIKE improvement vs HAR-RV (mean)"]
     trees = {"Random Forest", "XGBoost", "XGBoost (S&P only)"}
-    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    fig, ax = plt.subplots(figsize=(7.5, 4.6))
     ypos = np.arange(len(order))[::-1]
     for yy, name in zip(ypos, order):
         post_hoc = "post-hoc" in name

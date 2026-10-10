@@ -127,7 +127,7 @@ if __name__ == "__main__":
             label="Intermarket (gold, oil, dollar, 10Y yield, VIX level)")
     ax.set_yticks(ypos)
     ax.set_yticklabels(labels)
-    ax.set_xlabel("Mean |SHAP value| (average push on the log-RV forecast)")
+    ax.set_xlabel("Mean |SHAP value| (average push on the log-variance forecast)")
     ax.set_title(f"XGBoost feature attribution, out-of-sample "
                  f"{oos_dates[0].year}-{oos_dates[-1].year}", loc="left")
     ax.spines[["top", "right"]].set_visible(False)

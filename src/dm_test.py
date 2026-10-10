@@ -9,6 +9,9 @@ not over-rejecting).
 Update 2026-09-21: two POST-HOC rows for the HAR-RV + VIX decomposition model
 (decompose_vix.py), added after seeing the pre-specified results. They are
 flagged in their own column and in the notes.
+Update 2026-10-08: two more POST-HOC rows for "HAR-X ex-VIX" (decompose_novix.py),
+requested in the draft-7 review. They test whether gold, oil, the dollar and the
+10Y yield help without VIX, and whether VIX adds anything on top of those four.
 """
 
 from pathlib import Path
@@ -27,6 +30,7 @@ MODEL_FILES = {
     "XGBoost": "xgb_predictions.parquet",
     "XGBoost (S&P only)": "xgb_spx_predictions.parquet",
     "HAR-RV + VIX": "har_vix_predictions.parquet",
+    "HAR-X ex-VIX": "har_novix_predictions.parquet",
 }
 
 # (baseline, challenger) pairs. A positive mean loss differential means
@@ -44,8 +48,13 @@ COMPARISONS = [
     # does the VIX level help, and do the other four assets add anything beyond it?
     ("HAR-RV", "HAR-RV + VIX"),
     ("HAR-RV + VIX", "HAR-X"),
+    # POST-HOC (added 2026-10-08, draft-7 review): do the four non-VIX markets
+    # help on their own, and does VIX add anything beyond them?
+    ("HAR-RV", "HAR-X ex-VIX"),
+    ("HAR-X ex-VIX", "HAR-X"),
 ]
-POST_HOC_PAIRS = {("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X")}
+POST_HOC_PAIRS = {("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X"),
+                  ("HAR-RV", "HAR-X ex-VIX"), ("HAR-X ex-VIX", "HAR-X")}
 
 # Nested pairs: the smaller model uses a subset of the larger model's
 # inputs (HAR-RV = HAR-X with the intermarket coefficients set to zero;
@@ -53,7 +62,8 @@ POST_HOC_PAIRS = {("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X")}
 # DM statistic's distribution is non-standard (Clark & McCracken 2001;
 # Clark & West 2007), and the usual test is typically conservative. Flag it.
 NESTED_PAIRS = {("HAR-RV", "HAR-X"), ("XGBoost (S&P only)", "XGBoost"),
-                ("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X")}
+                ("HAR-RV", "HAR-RV + VIX"), ("HAR-RV + VIX", "HAR-X"),
+                ("HAR-RV", "HAR-X ex-VIX"), ("HAR-X ex-VIX", "HAR-X")}
 
 
 def load_qlike(name, filename):
@@ -153,8 +163,10 @@ def main():
     lines.append(
         "**Post-hoc rows:** the two HAR-RV + VIX comparisons were added after "
         "the six pre-specified comparisons had been run and the SHAP results "
-        "seen. They describe where HAR-X's gain comes from; they are not part "
-        "of the pre-specified test set, so read their p-values more cautiously."
+        "seen; the two HAR-X ex-VIX comparisons were added on 2026-10-08 at the "
+        "reviewer's request. They describe where HAR-X's gain comes from; they "
+        "are not part of the pre-specified test set, so read their p-values more "
+        "cautiously (Bonferroni for all 10 tests: 0.05/10 = 0.005)."
     )
     md_path.write_text("\n".join(lines), encoding="utf-8")
 
